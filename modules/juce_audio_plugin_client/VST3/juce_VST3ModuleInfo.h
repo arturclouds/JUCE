@@ -36,6 +36,16 @@
 
 #ifndef DOXYGEN
 
+#if JUCE_MAC
+ #include <dlfcn.h>   // AnyWare minting: locate the bundle to read identity.json (runtime PLUGIN_CODE)
+#endif
+#if JUCE_WINDOWS
+ #include <windows.h>
+ #include <cstdio>
+ #include <cstring>
+ #include <string>
+#endif
+
 namespace juce
 {
 
@@ -51,6 +61,136 @@ namespace juce
     return iid;
 }
 
+// ── AnyWare MINTING (identity-as-data) ──────────────────────────────────────────────────────
+// The plugin's 4-char PLUGIN_CODE drives its VST3 FUID (and AU subtype). To let ONE built binary
+// serve many distinct "nameplate" plugins minted by COPYING the bundle (no recompile), the code can
+// be overridden at runtime by a `Contents/Resources/identity.json` ("code":"XXXX") inside the bundle.
+// Falls back to the compile-time JucePlugin_PluginCode (the generic build). macOS only for now.
+[[maybe_unused]] static uint32_t anywareRuntimePluginCode()
+{
+   #if JUCE_MAC
+    // Plain POSIX/stdio (this header is also compiled into the lightweight vst3 manifest helper,
+    // which has NO juce_core) — locate the bundle via dladdr, read identity.json, pull "code":"XXXX".
+    static const uint32_t code = []() -> uint32_t
+    {
+        ::Dl_info info{};
+        if (::dladdr ((const void*) &anywareRuntimePluginCode, &info) != 0 && info.dli_fname != nullptr)
+        {
+            std::string p (info.dli_fname);                  // …/Contents/MacOS/<bin>
+            auto slash = p.find_last_of ('/'); if (slash != std::string::npos) p.erase (slash);   // strip /<bin>
+            slash = p.find_last_of ('/');      if (slash != std::string::npos) p.erase (slash);    // strip /MacOS
+            p += "/Resources/identity.json";
+            if (FILE* f = std::fopen (p.c_str(), "rb"))
+            {
+                char buf[512];
+                const auto n = std::fread (buf, 1, sizeof (buf) - 1, f);
+                std::fclose (f);
+                buf[n] = '\0';
+                if (const char* k = std::strstr (buf, "\"code\""))
+                    if (const char* q = std::strchr (k + 6, '"'))
+                        if (q[1] && q[2] && q[3] && q[4])
+                            return (((uint32_t) (unsigned char) q[1]) << 24) | (((uint32_t) (unsigned char) q[2]) << 16)
+                                 | (((uint32_t) (unsigned char) q[3]) <<  8) |  ((uint32_t) (unsigned char) q[4]);
+            }
+        }
+        return JucePlugin_PluginCode;
+    }();
+    return code;
+   #elif JUCE_WINDOWS
+    static const uint32_t code = []() -> uint32_t
+    {
+        HMODULE mod = nullptr;
+        if (GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCSTR) &anywareRuntimePluginCode, &mod) && mod != nullptr)
+        {
+            char path[1024] {};
+            if (GetModuleFileNameA (mod, path, (DWORD) sizeof (path)) > 0)
+            {
+                std::string p (path);   // …\Contents\x86_64-win\<bin>.vst3
+                auto bs = p.find_last_of ("\\/"); if (bs != std::string::npos) p.erase (bs);
+                bs = p.find_last_of ("\\/");      if (bs != std::string::npos) p.erase (bs);
+                p += "\\Resources\\identity.json";
+                if (FILE* f = std::fopen (p.c_str(), "rb"))
+                {
+                    char buf[512]; const auto n = std::fread (buf, 1, sizeof (buf) - 1, f); std::fclose (f); buf[n] = '\0';
+                    if (const char* k = std::strstr (buf, "\"code\""))
+                        if (const char* q = std::strchr (k + 6, '"'))
+                            if (q[1] && q[2] && q[3] && q[4])
+                                return (((uint32_t) (unsigned char) q[1]) << 24) | (((uint32_t) (unsigned char) q[2]) << 16)
+                                     | (((uint32_t) (unsigned char) q[3]) <<  8) |  ((uint32_t) (unsigned char) q[4]);
+                }
+            }
+        }
+        return JucePlugin_PluginCode;
+    }();
+    return code;
+   #else
+    return JucePlugin_PluginCode;
+   #endif
+}
+
+// Same idea for the DISPLAYED plugin NAME: the host reads it from the binary factory (PClassInfo2 name),
+// NOT from moduleinfo.json — so a COPIED bundle must report its own name from identity.json ("name"),
+// else it shows the compile-time JucePlugin_Name ("AnyWare"). Falls back to JucePlugin_Name. macOS only.
+[[maybe_unused]] static const char* anywareRuntimeName()
+{
+   #if JUCE_MAC
+    static const std::string name = []() -> std::string
+    {
+        ::Dl_info info{};
+        if (::dladdr ((const void*) &anywareRuntimeName, &info) != 0 && info.dli_fname != nullptr)
+        {
+            std::string p (info.dli_fname);
+            auto slash = p.find_last_of ('/'); if (slash != std::string::npos) p.erase (slash);
+            slash = p.find_last_of ('/');      if (slash != std::string::npos) p.erase (slash);
+            p += "/Resources/identity.json";
+            if (FILE* f = std::fopen (p.c_str(), "rb"))
+            {
+                char buf[512];
+                const auto n = std::fread (buf, 1, sizeof (buf) - 1, f);
+                std::fclose (f);
+                buf[n] = '\0';
+                if (const char* k = std::strstr (buf, "\"name\""))
+                    if (const char* q = std::strchr (k + 6, '"'))
+                        if (const char* e = std::strchr (q + 1, '"'))
+                            return std::string (q + 1, (size_t) (e - (q + 1)));
+            }
+        }
+        return std::string (JucePlugin_Name);
+    }();
+    return name.c_str();
+   #elif JUCE_WINDOWS
+    static const std::string name = []() -> std::string
+    {
+        HMODULE mod = nullptr;
+        if (GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCSTR) &anywareRuntimeName, &mod) && mod != nullptr)
+        {
+            char path[1024] {};
+            if (GetModuleFileNameA (mod, path, (DWORD) sizeof (path)) > 0)
+            {
+                std::string p (path);
+                auto bs = p.find_last_of ("\\/"); if (bs != std::string::npos) p.erase (bs);
+                bs = p.find_last_of ("\\/");      if (bs != std::string::npos) p.erase (bs);
+                p += "\\Resources\\identity.json";
+                if (FILE* f = std::fopen (p.c_str(), "rb"))
+                {
+                    char buf[512]; const auto n = std::fread (buf, 1, sizeof (buf) - 1, f); std::fclose (f); buf[n] = '\0';
+                    if (const char* k = std::strstr (buf, "\"name\""))
+                        if (const char* q = std::strchr (k + 6, '"'))
+                            if (const char* e = std::strchr (q + 1, '"'))
+                                return std::string (q + 1, (size_t) (e - (q + 1)));
+                }
+            }
+        }
+        return std::string (JucePlugin_Name);
+    }();
+    return name.c_str();
+   #else
+    return JucePlugin_Name;
+   #endif
+}
+
 [[maybe_unused]] static VST3Interface::Id getVST3InterfaceId (VST3Interface::Type interfaceType)
 {
    #if JUCE_VST3_CAN_REPLACE_VST2
@@ -58,7 +198,7 @@ namespace juce
         return VST3Interface::vst2PluginId (JucePlugin_VSTUniqueID, JucePlugin_Name, interfaceType);
    #endif
 
-    return VST3Interface::jucePluginId (JucePlugin_ManufacturerCode, JucePlugin_PluginCode, interfaceType);
+    return VST3Interface::jucePluginId (JucePlugin_ManufacturerCode, anywareRuntimePluginCode(), interfaceType);
 }
 
 [[maybe_unused]] static std::vector<VST3Interface::Id> getAllVST3CompatibleClasses()
@@ -286,7 +426,7 @@ protected:
             : info2 ((const char*) interfaceId.data(),
                      Steinberg::PClassInfo::kManyInstances,
                      name,
-                     JucePlugin_Name,
+                     anywareRuntimeName(),
                      includeFlagsAndCategory ? JucePlugin_Vst3ComponentFlags : 0,
                      includeFlagsAndCategory ? JucePlugin_Vst3Category : "",
                      JucePlugin_Manufacturer,
